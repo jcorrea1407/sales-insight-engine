@@ -1,0 +1,60 @@
+# Sales Insight Engine - Comprehensive Requirements
+# Merged from requirements_minimal.txt, requirements.txt, and requirements_working.txt
+# Version constraints use >= for minimum compatibility
+
+# ======================
+# Core Dependencies
+# ======================
+
+# Data Seeding & Database
+supabase>=2.28.3
+faker>=20.0.0
+
+# AI Orchestration & Logic
+langchain>=0.1.0
+langchain-openai>=0.0.1
+langgraph>=0.0.1
+openai>=1.0.0
+
+# HTTP Server (Phase 5 Integration)
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+pydantic>=2.5.0
+httpx>=0.25.0
+sse-starlette>=1.6.0
+
+# Utilities & Configuration
+python-dotenv>=1.0.0
+tenacity>=8.2.0
+python-dateutil>=2.8.0
+pytz>=2023.0
+pyyaml>=6.0
+
+# Data Parsing & Extraction
+beautifulsoup4>=4.12.0
+lxml>=4.9.0
+
+# ======================
+# Development Dependencies
+# ======================
+
+# Type Checking & Static Analysis
+mypy>=1.0.0
+
+# Code Formatting & Linting
+black>=23.0.0
+flake8>=6.0.0
+
+# Testing Framework
+pytest>=7.0.0
+
+# ======================
+# Optional / Future Dependencies
+# ======================
+
+# Google API Integration (if needed)
+# google-auth-oauthlib>=1.2.0
+# google-api-python-client>=2.120.0
+
+# Note: For production deployment, consider pinning exact versions in a separate
+# requirements-prod.txt or using pip-tools to generate locked requirements.

@@ -1,0 +1,82 @@
+{
+  "customers_created": 15,
+  "support_tickets_created": 22,
+  "transcripts_created": 15,
+  "churn_scenarios": [
+    {
+      "customer_id": "e178a430-fd54-40cf-ba45-7f26c43faa05",
+      "scenario": "Leadership Change",
+      "risk": "high"
+    },
+    {
+      "customer_id": "83dce06e-277b-42fd-9498-cb8904a97968",
+      "scenario": "Strategic Partnership Ending",
+      "risk": "high"
+    },
+    {
+      "customer_id": "4c6f1624-d212-44c2-8520-9cbb67b20c57",
+      "scenario": "User Adoption Issues",
+      "risk": "medium"
+    },
+    {
+      "customer_id": "4b062198-df6a-4972-8c82-8a79163b9a68",
+      "scenario": "Product Fit Issues",
+      "risk": "medium"
+    },
+    {
+      "customer_id": "463b8861-f11a-4c9e-9416-16a0bd444c69",
+      "scenario": "Integration Complexity",
+      "risk": "medium"
+    },
+    {
+      "customer_id": "94bbeac4-bdb9-4c45-a6fa-1c0c5bb2a54c",
+      "scenario": "Leadership Change",
+      "risk": "high"
+    },
+    {
+      "customer_id": "8f724bae-aa39-4529-8cb1-20e6551cf261",
+      "scenario": "Budget Cuts",
+      "risk": "high"
+    },
+    {
+      "customer_id": "53600d96-5a15-4d43-9130-cb502fe3706b",
+      "scenario": "Competitor Poaching",
+      "risk": "high"
+    },
+    {
+      "customer_id": "c19457ac-00cf-4057-8660-ae65ca0e285a",
+      "scenario": "Data Security Concerns",
+      "risk": "high"
+    },
+    {
+      "customer_id": "fabb0d87-11eb-4b4c-971f-121843deebbc",
+      "scenario": "Leadership Change",
+      "risk": "high"
+    },
+    {
+      "customer_id": "673f57dc-16a6-48b6-8e6a-f7a723da2f4d",
+      "scenario": "Support Response Time",
+      "risk": "high"
+    },
+    {
+      "customer_id": "25b3a5e3-1a03-47f9-8a9c-b5a5684afe00",
+      "scenario": "Support Response Time",
+      "risk": "high"
+    },
+    {
+      "customer_id": "13b5e164-5b0c-4c14-95d1-f7fa34ca804b",
+      "scenario": "Platform Migration",
+      "risk": "high"
+    },
+    {
+      "customer_id": "699fdf73-96c9-4d57-aa91-1f70c39298ef",
+      "scenario": "Service Delivery Delays",
+      "risk": "medium"
+    },
+    {
+      "customer_id": "8ef0788b-f1f3-4257-8be7-2913b3d4da6d",
+      "scenario": "Competitor Poaching",
+      "risk": "high"
+    }
+  ]
+}
