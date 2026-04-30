@@ -323,34 +323,47 @@ async def search_customer_history(customer_id: str, query: str, similarity_thres
         _reset_supabase_client()
         raise RuntimeError(f"Vector search failed: {str(e)}")
 
+# Module-level OpenAI client singleton for embeddings — reuses the same httpx connection
+# pool across all calls instead of creating a new pool per invocation (which caused pool
+# exhaustion when the Churn Risk Feed fired 5 parallel search_customer_history calls).
+_openai_client: Optional[Any] = None
+
+def _get_openai_client() -> Optional[Any]:
+    global _openai_client
+    if _openai_client is not None:
+        return _openai_client
+    import openai
+    openai_api_key = os.environ.get("OPENAI_API_KEY")
+    if not openai_api_key:
+        return None
+    _openai_client = openai.AsyncOpenAI(api_key=openai_api_key)
+    return _openai_client
+
+
 async def _generate_embedding(text: str, dimensions: int = 1536) -> List[float]:
     """
     Generate an embedding vector using OpenAI's text-embedding-ada-002 model.
-    
+
     Args:
         text (str): Input text to generate embedding for
         dimensions (int): Dimension of the embedding vector (default 1536 for OpenAI)
-        
+
     Returns:
         List[float]: Embedding vector
     """
-    import openai
     from tenacity import retry, stop_after_attempt, wait_exponential
-    
-    # Configure OpenAI client
-    openai_api_key = os.environ.get("OPENAI_API_KEY")
-    if not openai_api_key:
+
+    client = _get_openai_client()
+    if client is None:
         logger.warning("OPENAI_API_KEY not found, falling back to dummy embeddings")
         return _generate_dummy_embedding(text, dimensions)
-    
-    # Define retry decorator for OpenAI API calls
+
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
         reraise=True
     )
     async def get_embedding():
-        client = openai.AsyncOpenAI(api_key=openai_api_key)
         try:
             response = await client.embeddings.create(
                 model="text-embedding-ada-002",
@@ -360,11 +373,9 @@ async def _generate_embedding(text: str, dimensions: int = 1536) -> List[float]:
         except Exception as e:
             logger.error(f"OpenAI embedding generation failed: {e}")
             raise
-    
+
     try:
-        # Get embedding from OpenAI
-        embedding = await get_embedding()
-        return embedding
+        return await get_embedding()
     except Exception as e:
         logger.warning(f"Failed to generate OpenAI embedding: {e}, falling back to dummy embedding")
         return _generate_dummy_embedding(text, dimensions)
@@ -474,8 +485,273 @@ async def _fallback_similarity_search(customer_id: str, query: str, similarity_t
         logger.error(f"Fallback search failed: {e}")
         raise RuntimeError(f"Fallback search failed: {str(e)}")
 
+@tool
+async def get_portfolio_metrics(limit: int = 1000) -> Dict[str, Any]:
+    """
+    Fetches aggregate portfolio-wide metrics across ALL customers in the database.
+
+    Use this tool for global or portfolio-level queries such as:
+    - "What is our total ACV?"
+    - "How many customers are at risk?"
+    - "Show me portfolio health or sector breakdown"
+    - "What is the at-risk ACV?"
+
+    Do NOT use this tool when the query is about a specific named customer.
+
+    Args:
+        limit (int): Max customers to scan. Defaults to 1000.
+
+    Returns:
+        Dict containing:
+            - total_customers: total count
+            - total_acv: sum of all annual_contract_value
+            - avg_acv: average ACV across all customers
+            - at_risk_acv: total ACV of at-risk customers
+            - status_breakdown: {active, at_risk, churned} counts
+            - acv_by_status: {active, at_risk, churned} ACV sums
+            - sector_breakdown: {sector_name: count, ...}
+    """
+    if not 1 <= limit <= 10000:
+        raise ValueError("limit must be between 1 and 10000")
+
+    logger.info("Fetching portfolio-wide aggregate metrics")
+    try:
+        supabase = await get_supabase()
+        response = await (
+            supabase.table("customers")
+            .select("id, name, annual_contract_value, status, sector")
+            .limit(limit)
+            .execute()
+        )
+        customers = response.data or []
+
+        total_acv = 0
+        status_counts: Dict[str, int] = {"active": 0, "at_risk": 0, "churned": 0}
+        acv_by_status: Dict[str, int] = {"active": 0, "at_risk": 0, "churned": 0}
+        sector_counts: Dict[str, int] = {}
+
+        for c in customers:
+            acv = c.get("annual_contract_value") or 0
+            status = c.get("status", "unknown")
+            sector = (c.get("sector") or "Unknown").encode(
+                "utf-8", errors="ignore"
+            ).decode("utf-8")
+
+            total_acv += acv
+            if status in status_counts:
+                status_counts[status] += 1
+                acv_by_status[status] += acv
+            sector_counts[sector] = sector_counts.get(sector, 0) + 1
+
+        n = len(customers)
+        return {
+            "total_customers": n,
+            "total_acv": total_acv,
+            "avg_acv": total_acv // n if n else 0,
+            "at_risk_acv": acv_by_status.get("at_risk", 0),
+            "status_breakdown": status_counts,
+            "acv_by_status": acv_by_status,
+            "sector_breakdown": sector_counts,
+        }
+    except Exception as e:
+        logger.error(f"Portfolio metrics fetch failed: {e}")
+        _reset_supabase_client()
+        raise RuntimeError(f"Portfolio metrics query failed: {str(e)}")
+
+
+@tool
+async def list_customers(
+    status: Optional[str] = None,
+    min_acv: Optional[int] = None,
+    order_by: str = "annual_contract_value",
+    order_desc: bool = True,
+    limit: int = 10,
+) -> Dict[str, Any]:
+    """
+    Returns a filtered, ranked list of customers with their key metrics.
+
+    Use this tool when the query asks for a LIST or RANKING of customers, such as:
+    - "Which customers are most likely to churn?" -> status="at_risk"
+    - "Top 5 accounts by ACV" -> order_by="annual_contract_value", limit=5
+    - "Show me all active customers" -> status="active"
+    - "List customers with ACV over $500K" -> min_acv=500000
+
+    Do NOT use this for a single named customer (use get_customer_metrics).
+    Do NOT use this for portfolio aggregates (use get_portfolio_metrics).
+
+    Args:
+        status: Filter by customer status: "at_risk", "active", or "churned". Null returns all.
+        min_acv: Minimum annual_contract_value in USD. Null applies no lower bound.
+        order_by: Column to sort by. Supports "annual_contract_value". Default: "annual_contract_value".
+        order_desc: True for descending (highest first). Default: True.
+        limit: Maximum number of customers to return. Default 10, max 50.
+
+    Returns:
+        Dict with:
+            - customers: List of customer records (id, name, status, annual_contract_value, sector)
+            - total: Number of records returned
+            - filters_applied: Echo of the active filters
+    """
+    limit = max(1, min(limit, 50))
+    valid_statuses = {"at_risk", "active", "churned"}
+    if status and status not in valid_statuses:
+        raise ValueError(f"status must be one of {valid_statuses} or null")
+
+    logger.info(
+        "list_customers | status=%s min_acv=%s order=%s%s limit=%s",
+        status, min_acv, order_by, " desc" if order_desc else " asc", limit,
+    )
+    try:
+        supabase = await get_supabase()
+        query = supabase.table("customers").select(
+            "id, name, annual_contract_value, status, sector, created_at"
+        )
+
+        if status:
+            query = query.eq("status", status)
+        if min_acv is not None:
+            query = query.gte("annual_contract_value", min_acv)
+
+        query = query.order(order_by, desc=order_desc).limit(limit)
+        response = await query.execute()
+
+        customers = []
+        for row in (response.data or []):
+            for key, value in row.items():
+                if isinstance(value, str):
+                    row[key] = encode_apostrophes(
+                        value.encode("utf-8", errors="ignore").decode("utf-8")
+                    )
+            customers.append(row)
+
+        filters_applied: Dict[str, Any] = {"order_by": order_by, "order_desc": order_desc, "limit": limit}
+        if status:
+            filters_applied["status"] = status
+        if min_acv is not None:
+            filters_applied["min_acv"] = min_acv
+
+        return {"customers": customers, "total": len(customers), "filters_applied": filters_applied}
+
+    except Exception as e:
+        logger.error(f"list_customers failed: {e}")
+        _reset_supabase_client()
+        raise RuntimeError(f"list_customers query failed: {str(e)}")
+
+
+async def _global_fallback_search(query: str, limit: int) -> List[Dict[str, Any]]:
+    """Text-based fallback that searches across all customers when the vector RPC is unavailable."""
+    logger.warning("Using global text-based fallback search (no customer filter)")
+    supabase = await get_supabase()
+    pattern = _safe_ilike_pattern(query)
+    half = max(1, limit // 2)
+
+    tickets_q, transcripts_q = await asyncio.gather(
+        supabase.table("support_tickets")
+        .select("id, customer_id, content, sentiment_score, created_at")
+        .ilike("content", pattern)
+        .limit(half)
+        .execute(),
+        supabase.table("meeting_transcripts")
+        .select("id, customer_id, transcript_text, created_at")
+        .ilike("transcript_text", pattern)
+        .limit(half)
+        .execute(),
+    )
+
+    results = (
+        _process_ticket_rows(tickets_q.data or [])
+        + _process_transcript_rows(transcripts_q.data or [])
+    )
+
+    if not results:
+        # No keyword match — return most recent records across the portfolio
+        tickets_q, transcripts_q = await asyncio.gather(
+            supabase.table("support_tickets")
+            .select("id, customer_id, content, sentiment_score, created_at")
+            .order("created_at", desc=True)
+            .limit(half)
+            .execute(),
+            supabase.table("meeting_transcripts")
+            .select("id, customer_id, transcript_text, created_at")
+            .order("created_at", desc=True)
+            .limit(half)
+            .execute(),
+        )
+        results = (
+            _process_ticket_rows(tickets_q.data or [])
+            + _process_transcript_rows(transcripts_q.data or [])
+        )
+
+    return results
+
+
+@tool
+async def search_global_history(query: str, limit: int = 15) -> List[Dict[str, Any]]:
+    """
+    Searches support tickets and meeting transcripts across ALL customers using vector similarity.
+
+    Use this tool for global or portfolio-wide qualitative queries such as:
+    - "What are the most common customer complaints?"
+    - "What are customers saying about pricing?"
+    - "What themes appear across QBR transcripts?"
+    - "Which accounts have mentioned competitor X?"
+
+    Do NOT use this tool when searching history for a specific named customer — use
+    search_customer_history instead.
+
+    Args:
+        query (str): Natural language query describing what to search for.
+        limit (int): Maximum number of results to return. Defaults to 15.
+
+    Returns:
+        List of matching records (support tickets and transcripts) from any customer,
+        each containing: id, customer_id, content, sentiment_score, similarity,
+        source_type, created_at.
+    """
+    if not query or not isinstance(query, str):
+        raise ValueError("query must be a non-empty string")
+    query = query.strip()
+    if not query:
+        raise ValueError("query cannot be empty or whitespace")
+
+    logger.info(f"Global history search: '{query[:60]}...'")
+    try:
+        supabase = await get_supabase()
+        query_embedding = await _generate_embedding(query)
+
+        response = await supabase.rpc(
+            "search_customer_context",
+            {
+                "query_embedding": query_embedding,
+                "similarity_threshold": 0.45,
+                "match_count": limit,
+                # Intentionally omitting p_customer_id to search across all customers
+            },
+        ).execute()
+
+        if response.data:
+            results = []
+            for item in response.data:
+                if isinstance(item, dict):
+                    for key, value in item.items():
+                        if isinstance(value, str):
+                            item[key] = encode_apostrophes(
+                                value.encode("utf-8", errors="ignore").decode("utf-8")
+                            )
+                    results.append(item)
+            logger.info(f"Global vector search returned {len(results)} results")
+            return results
+
+        logger.warning("Global vector search returned no data; using text fallback")
+        return await _global_fallback_search(query, limit)
+
+    except Exception as e:
+        logger.error(f"Global history search failed: {e}")
+        return await _global_fallback_search(query, limit)
+
+
 # Export tools for LangGraph integration
-__all__ = ["get_customer_metrics", "search_customer_history"]
+__all__ = ["get_customer_metrics", "search_customer_history", "get_portfolio_metrics", "search_global_history", "list_customers"]
 
 if __name__ == "__main__":
     # Simple test to verify tools are working

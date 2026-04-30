@@ -43,35 +43,36 @@ async function* simulateAgentExecution(query: string): AsyncGenerator<AgentMessa
       status: "running",
       timestamp: Date.now()
     }
-    
-    yield { type: "tool_status", toolStatus }
+
+    yield { type: "tool_status", toolStatus, content: null }
     await delay(800 + Math.random() * 600)
-    
-    yield { 
-      type: "tool_status", 
-      toolStatus: { ...toolStatus, status: "complete" }
+
+    yield {
+      type: "tool_status",
+      toolStatus: { ...toolStatus, status: "complete" },
+      content: null
     }
     await delay(200)
   }
-  
+
   // Generate response based on query
   const response = generateResponse(query)
-  
+
   // Stream the response in chunks
   const words = response.split(" ")
   let buffer = ""
-  
+
   for (let i = 0; i < words.length; i++) {
     buffer += words[i] + " "
-    
+
     if (i % 5 === 4 || i === words.length - 1) {
-      yield { type: "content", content: buffer }
+      yield { type: "content", content: buffer, toolStatus: null }
       buffer = ""
       await delay(50)
     }
   }
-  
-  yield { type: "complete" }
+
+  yield { type: "complete", content: null, toolStatus: null }
 }
 
 function getToolDisplayName(name: ToolName): string {
@@ -123,7 +124,7 @@ Based on my analysis of customer data, support tickets, and sentiment trends, he
 
 | Rank | Customer | Risk Score | ACV | Key Concern |
 |------|----------|------------|-----|-------------|
-| ${atRisk.map((b, i) => `| ${i + 1} | ${b.customer.name} | ${b.riskScore}% | $${(b.customer.acv / 1000).toFixed(0)}K | ${b.triggers[0]} |`).join("\n")}
+${atRisk.map((b, i) => `| ${i + 1} | ${b.customer.name} | ${b.riskScore}% | $${(b.customer.acv / 1000).toFixed(0)}K | ${b.triggers[0]} |`).join("\n")}
 
 **Total At-Risk ACV:** $${(totalACV / 1000000).toFixed(2)}M
 
@@ -169,9 +170,32 @@ I analyzed your question against our customer database, support tickets, and rec
 Would you like me to dive deeper into any specific account or provide more details on a particular metric?`
 }
 
+function streamBackendError(message: string): Response {
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream({
+    start(controller) {
+      const errorFrame: AgentMessage = { type: "content", content: `**Error:** ${message}`, toolStatus: null }
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify(errorFrame)}\n\n`))
+      const completeFrame: AgentMessage = { type: "complete", content: null, toolStatus: null }
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify(completeFrame)}\n\n`))
+      controller.close()
+    }
+  })
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      "Connection": "keep-alive"
+    }
+  })
+}
+
 export async function POST(request: NextRequest) {
+  let query = ""
   try {
-    const { query, customer_id, stream = true } = await request.json()
+    const body = await request.json()
+    const { customer_id, stream = true } = body
+    query = body.query ?? ""
     
     if (!query || typeof query !== "string") {
       return new Response(JSON.stringify({ error: "Query is required" }), {
@@ -198,9 +222,9 @@ export async function POST(request: NextRequest) {
     if (!pythonResponse.ok) {
       const errorText = await pythonResponse.text()
       console.error(`Python backend error (${pythonResponse.status}):`, errorText)
-      
-      // Fallback to mock data if backend is unavailable
-      return await handleMockResponse(query)
+      return streamBackendError(
+        `Python backend returned HTTP ${pythonResponse.status}. Check the server logs for details.`
+      )
     }
 
     // If streaming is requested, pipe the response
@@ -223,10 +247,13 @@ export async function POST(request: NextRequest) {
     }
   } catch (error) {
     console.error("Error in agent route:", error)
-    
-    // Fallback to mock response
-    const { query } = await request.json().catch(() => ({ query: "" }))
-    return await handleMockResponse(query || "Error occurred")
+    const isConnRefused =
+      error instanceof Error &&
+      (error.message.includes("ECONNREFUSED") || error.message.includes("fetch failed"))
+    const msg = isConnRefused
+      ? "Python backend is unavailable. Start it with: `python server.py`"
+      : `Agent error: ${error instanceof Error ? error.message : "Unknown error"}`
+    return streamBackendError(msg)
   }
 }
 

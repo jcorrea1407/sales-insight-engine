@@ -1,6 +1,7 @@
 "use client"
 
 import { useState, useEffect } from "react"
+import { toast } from "sonner"
 import { Mail, MessageSquare, Send, Loader2, Check, AlertCircle } from "lucide-react"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog"
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs"
@@ -14,17 +15,18 @@ interface OutreachModalProps {
   brief: ChurnBrief | null
   isOpen: boolean
   onClose: () => void
+  onSuccess?: () => void
 }
 
 type OutreachType = "email" | "slack"
 type SendStatus = "idle" | "sending" | "success" | "error"
 
-export function OutreachModal({ brief, isOpen, onClose }: OutreachModalProps) {
+export function OutreachModal({ brief, isOpen, onClose, onSuccess }: OutreachModalProps) {
   const [outreachType, setOutreachType] = useState<OutreachType>("email")
   const [emailTo, setEmailTo] = useState("")
   const [emailSubject, setEmailSubject] = useState("")
   const [message, setMessage] = useState("")
-  const [slackChannel, setSlackChannel] = useState("#account-alerts")
+  const [slackChannel, setSlackChannel] = useState("#sales-insight-engine")
   const [sendStatus, setSendStatus] = useState<SendStatus>("idle")
   const [error, setError] = useState<string | null>(null)
 
@@ -76,25 +78,26 @@ Best regards`
     setError(null)
 
     try {
-      const endpoint = outreachType === "email" ? "/api/outreach/email" : "/api/outreach/slack"
-      
-      const payload = outreachType === "email"
-        ? {
-            recipient: emailTo.trim(),
-            subject: emailSubject,
-            message,
-            customerId: brief.customerId
-          }
-        : {
-            channel: slackChannel,
-            message: `*${emailSubject}*\n\n${message}`,
-            customerId: brief.customerId
-          }
+      const recipient = outreachType === "email" ? emailTo.trim() : slackChannel
+      const payload = {
+        channel: outreachType,
+        recipient,
+        message: outreachType === "slack" ? `*${emailSubject}*\n\n${message}` : message,
+        subject: emailSubject,
+        customer_id: brief.customerId,
+        brief_snapshot: `${brief.riskScore}% churn risk - ${brief.recommendation}`,
+        customer_context: {
+          customer_name: brief.customer.name,
+          risk_score: brief.riskScore,
+          acv: brief.customer.acv,
+          account_manager: brief.customer.accountManager.name,
+        },
+      }
 
-      const res = await fetch(endpoint, {
+      const res = await fetch("/api/notify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
       })
 
       if (!res.ok) {
@@ -103,14 +106,21 @@ Best regards`
       }
 
       setSendStatus("success")
-      
-      // Close modal after success
+      toast.success(
+        outreachType === "email"
+          ? `Email sent to ${recipient}`
+          : `Slack message sent to ${recipient}`
+      )
+      onSuccess?.()
+
       setTimeout(() => {
         onClose()
       }, 1500)
     } catch (err) {
       setSendStatus("error")
-      setError(err instanceof Error ? err.message : "An error occurred")
+      const msg = err instanceof Error ? err.message : "An error occurred"
+      setError(msg)
+      toast.error(msg)
     }
   }
 

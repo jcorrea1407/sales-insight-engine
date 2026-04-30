@@ -17,11 +17,11 @@ import time
 import traceback
 import textwrap
 from typing import Dict, List, Any, Optional, AsyncGenerator
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -43,6 +43,15 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 # Import existing orchestration module
 from orchestration import generate_sales_insights, SalesAgentState
 from tools import get_customer_metrics, search_customer_history
+
+try:
+    from backend.notifications.notify_router import dispatch as notify_dispatch
+    _notify_available = True
+except ImportError as _notify_import_err:
+    logger_boot = logging.getLogger("boot")
+    logger_boot.warning("Notification services unavailable: %s", _notify_import_err)
+    notify_dispatch = None  # type: ignore
+    _notify_available = False
 
 # Configure logging with UTF-8 encoding and detailed format
 logging.basicConfig(
@@ -115,7 +124,7 @@ analysis_cache = AnalysisCache(ttl_seconds=300)  # 5 minutes
 class OpenAICircuitBreaker:
     """Simple circuit breaker to prevent overwhelming OpenAI API during rate limits."""
 
-    def __init__(self, failure_threshold: int = 3, reset_timeout: int = 60):
+    def __init__(self, failure_threshold: int = 5, reset_timeout: int = 30):
         self.failure_count = 0
         self.last_failure_time: Optional[datetime] = None
         self.failure_threshold = failure_threshold
@@ -197,6 +206,24 @@ class OutreachRequest(BaseModel):
     channels: List[str] = Field(["slack", "email"], description="Channels to send outreach to")
     message: Optional[str] = Field(None, description="Custom message to include with the brief")
 
+class NotifyRequest(BaseModel):
+    """Request model for Phase 6.1 action-required notifications to account managers."""
+    channel: str = Field(..., description="Delivery channel: 'email' or 'slack'")
+    recipient: str = Field(..., description="Email address or Slack channel/user handle")
+    message: str = Field(..., min_length=10, description="Action-required body text")
+    subject: Optional[str] = Field(None, description="Email subject (ignored for Slack)")
+    customer_id: Optional[str] = Field(None, description="Supabase customer UUID for logging")
+    brief_snapshot: Optional[str] = Field(None, description="AI-synthesized brief text for the log")
+    customer_context: Optional[Dict[str, Any]] = Field(
+        None,
+        description="Enrichment dict: customer_name, risk_score, acv, account_manager"
+    )
+
+# In-memory rate-limit store: maps client IP -> list of UNIX timestamps for the last 60s.
+_rate_limit_store: Dict[str, List[float]] = {}
+_RATE_LIMIT_MAX = 10
+_RATE_LIMIT_WINDOW = 60.0
+
 # ======================
 # Application Lifespan
 # ======================
@@ -213,6 +240,8 @@ async def lifespan(app: FastAPI):
     if missing_vars:
         logger.warning(f"Missing environment variables: {missing_vars}")
         logger.warning("Some features may not work correctly")
+
+    asyncio.create_task(_prewarm_cache())
 
     yield
 
@@ -290,9 +319,7 @@ async def simulate_tool_execution(customer_id: str, query: str) -> AsyncGenerato
         "display_name": "Generating Insights"
     })
     
-    # Simulate tool execution with delays
     for tool in tools_to_simulate:
-        # Send running status
         yield AgentMessage(
             type="tool_status",
             toolStatus=ToolStatusUpdate(
@@ -302,11 +329,8 @@ async def simulate_tool_execution(customer_id: str, query: str) -> AsyncGenerato
                 timestamp=int(datetime.now().timestamp() * 1000)
             )
         )
-        
-        # Simulate processing time
-        await asyncio.sleep(0.8 + (0.6 if tool["name"] == "search_customer_history" else 0))
-        
-        # Send complete status
+        # Hold the "running" state long enough for the frontend to render the animated chip
+        await asyncio.sleep(0.9)
         yield AgentMessage(
             type="tool_status",
             toolStatus=ToolStatusUpdate(
@@ -316,8 +340,7 @@ async def simulate_tool_execution(customer_id: str, query: str) -> AsyncGenerato
                 timestamp=int(datetime.now().timestamp() * 1000)
             )
         )
-        
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.15)
 
 async def stream_agent_response(customer_id: str, query: str) -> AsyncGenerator[str, None]:
     """
@@ -345,9 +368,12 @@ async def stream_agent_response(customer_id: str, query: str) -> AsyncGenerator[
         # Use the existing orchestration module
         # Fix: generate_sales_insights is async, must be awaited
         logger.info(f"[DEBUG] Calling generate_sales_insights with customer_id={customer_id}")
-        result = await generate_sales_insights(
-            customer_id=customer_id or "unknown",  # Default to unknown to trigger resolution
-            query=query
+        result = await asyncio.wait_for(
+            generate_sales_insights(
+                customer_id=customer_id or "unknown",
+                query=query
+            ),
+            timeout=100.0
         )
         elapsed = time.time() - start_time
         logger.info(f"[DEBUG] generate_sales_insights completed in {elapsed:.2f}s, result keys: {list(result.keys()) if result else 'None'}")
@@ -383,12 +409,14 @@ async def stream_agent_response(customer_id: str, query: str) -> AsyncGenerator[
     except asyncio.TimeoutError as e:
         elapsed = time.time() - start_time
         logger.error(f"[DEBUG] Timeout in stream_agent_response after {elapsed:.1f}s: {e}")
-        yield _sse_frame(AgentMessage(type="error", content=f"Agent workflow timeout after {elapsed:.1f}s: {str(e)}"))
+        yield _sse_frame(AgentMessage(type="error", content=f"Agent analysis timed out after {elapsed:.0f}s. The OpenAI API may be under load — try again in a moment."))
+        yield _sse_frame(AgentMessage(type="complete"))
     except Exception as e:
         elapsed = time.time() - start_time
         logger.error(f"Error in agent workflow after {elapsed:.1f}s: {type(e).__name__}: {e}")
         logger.error(f"[DEBUG] Traceback: {traceback.format_exc()[:500]}")
-        yield _sse_frame(AgentMessage(type="error", content=str(e)))
+        yield _sse_frame(AgentMessage(type="error", content=f"Agent error: {str(e)}"))
+        yield _sse_frame(AgentMessage(type="complete"))
 
 # ======================
 # API Endpoints
@@ -496,13 +524,93 @@ async def get_customers(
         logger.error(f"Error fetching customers: {e}")
         raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
 
+async def _analyze_single_customer(
+    customer: Dict[str, Any],
+    use_cache: bool,
+    per_customer_timeout: float,
+) -> Dict[str, Any]:
+    """
+    Analyze one customer and return { result, source, customer }.
+    Always returns a brief — falls back to rule-based analysis on any failure.
+    Designed to be run concurrently via asyncio.gather().
+    """
+    customer_id = customer["id"]
+    customer_name = customer.get("name", "customer")
+    acv = customer.get("annual_contract_value", 0)
+    query = f"Assess churn risk for {customer_name} with ACV ${acv:,}"
+
+    if use_cache:
+        cached = analysis_cache.get(customer_id)
+        if cached:
+            logger.info("Cache hit for %s", customer_name)
+            return {"result": cached, "source": "cache", "customer": customer}
+
+    if openai_circuit_breaker.is_open:
+        logger.warning("Circuit breaker open, using fallback for %s", customer_name)
+        return {
+            "result": _generate_fallback_analysis(customer, query),
+            "source": "fallback_circuit_open",
+            "customer": customer,
+        }
+
+    try:
+        result = await asyncio.wait_for(
+            generate_sales_insights(customer_id=customer_id, query=query),
+            timeout=per_customer_timeout,
+        )
+        if result and not result.get("error"):
+            analysis_cache.set(customer_id, result)
+            openai_circuit_breaker.record_success()
+            logger.info("Live analysis complete for %s", customer_name)
+            return {"result": result, "source": "live_analysis", "customer": customer}
+
+        logger.warning("Analysis returned error for %s: %s", customer_name, result.get("error"))
+        openai_circuit_breaker.record_failure()
+        analysis_cache.set_timeout(customer_id, timeout_seconds=60)
+        return {
+            "result": _generate_fallback_analysis(customer, query),
+            "source": "fallback_analysis_failed",
+            "customer": customer,
+        }
+    except asyncio.TimeoutError:
+        logger.warning("Analysis timeout for %s after %.0fs", customer_name, per_customer_timeout)
+        openai_circuit_breaker.record_failure()
+        analysis_cache.set_timeout(customer_id, timeout_seconds=60)
+        return {
+            "result": _generate_fallback_analysis(customer, query),
+            "source": "fallback_timeout",
+            "customer": customer,
+        }
+    except Exception as exc:
+        logger.error("Analysis error for %s: %s", customer_name, exc)
+        openai_circuit_breaker.record_failure()
+        analysis_cache.set_timeout(customer_id, timeout_seconds=60)
+        return {
+            "result": _generate_fallback_analysis(customer, query),
+            "source": f"fallback_error_{type(exc).__name__}",
+            "customer": customer,
+        }
+
+
+async def _prewarm_cache() -> None:
+    """Background task: populate the analysis cache on server startup so the first
+    browser request hits warm data instead of cold LLM calls."""
+    await asyncio.sleep(3)  # let uvicorn finish binding before issuing DB calls
+    try:
+        logger.info("Pre-warming churn analysis cache...")
+        await get_proactive_insights(limit=5, use_cache=False)
+        logger.info("Cache pre-warm complete")
+    except Exception as exc:
+        logger.warning("Cache pre-warm failed (non-fatal): %s", exc)
+
+
 @app.get("/api/churn-risk/proactive")
 async def get_proactive_insights(
     limit: int = 5,
     min_acv: int = 100000,
     max_sentiment: float = -0.3,
     use_cache: bool = True,
-    timeout_seconds: int = 30
+    timeout_seconds: int = 120
 ):
     """
     Generate proactive insights for high-risk customers with timeout and fallback support.
@@ -558,111 +666,23 @@ async def get_proactive_insights(
         step_timings["customer_query"] = (datetime.now() - step_start).total_seconds()
         logger.info(f"Found {len(customers_response.data)} at-risk customers")
         
+        # Run all customer analyses concurrently — total time = slowest single customer.
+        logger.info("Running %d customer analyses in parallel", len(customers_response.data))
+        outcomes = await asyncio.gather(*[
+            _analyze_single_customer(c, use_cache, per_customer_timeout=25.0)
+            for c in customers_response.data
+        ])
+
+        successful_analyses = sum(1 for o in outcomes if o["source"] == "live_analysis")
+        cached_analyses     = sum(1 for o in outcomes if o["source"] == "cache")
+        failed_analyses     = len(outcomes) - successful_analyses - cached_analyses
+
         briefs = []
-        successful_analyses = 0
-        failed_analyses = 0
-        cached_analyses = 0
-        
-        # Check circuit breaker before making OpenAI calls
-        if not openai_circuit_breaker.allow_request():
-            logger.warning("OpenAI circuit breaker is OPEN, using cached/mock data only")
-            # We'll still try cached data but won't make new API calls
-        
-        for customer in customers_response.data:
-            customer_id = customer["id"]
-            customer_name = customer.get('name', 'customer')
-            acv = customer.get('annual_contract_value', 0)
-            query = f"Assess churn risk for {customer_name} with ACV ${acv:,}"
-            
-            # Check if we're approaching timeout
-            elapsed = (datetime.now() - start_time).total_seconds()
-            timeout_approaching = elapsed > timeout_seconds * 0.8  # 80% of timeout
-            logger.debug(f"Customer {customer_name}: elapsed={elapsed:.1f}s, timeout_seconds={timeout_seconds}, timeout_approaching={timeout_approaching}")
-            
-            # Check cache first if enabled
-            cached_result = None
-            if use_cache:
-                cached_result = analysis_cache.get(customer_id)
-                logger.debug(f"Customer {customer_name}: cache lookup result={'hit' if cached_result else 'miss'}")
-            
-            if cached_result:
-                logger.info(f"Using cached analysis for customer {customer_name} ({customer_id})")
-                result = cached_result
-                cached_analyses += 1
-                source = "cache"
-            elif openai_circuit_breaker.is_open or timeout_approaching:
-                # Circuit breaker is open OR we're approaching timeout, use fallback
-                if timeout_approaching:
-                    logger.warning(f"Approaching timeout ({elapsed:.1f}s), using fallback for customer {customer_name}")
-                    logger.warning(f"TIMEOUT DETAILS: total_timeout={timeout_seconds}s, elapsed={elapsed:.1f}s, remaining={timeout_seconds - elapsed:.1f}s")
-                    source = "fallback_timeout_approaching"
-                else:
-                    logger.warning(f"Circuit breaker open, using fallback for customer {customer_name}")
-                    source = "fallback_circuit_open"
-                
-                result = _generate_fallback_analysis(customer, query)
-                analysis_cache.set_timeout(customer_id, timeout_seconds=30)  # Short timeout
-                failed_analyses += 1
-                logger.info(f"Fallback analysis generated for {customer_name}, timeout set to 30s")
-            else:
-                # Run agent analysis with timeout protection
-                logger.info(f"Generating fresh analysis for customer {customer_name} ({customer_id})")
-                try:
-                    # Use asyncio timeout with individual timeout per customer
-                    import asyncio
-                    individual_timeout = min(15, timeout_seconds - elapsed - 2)  # Max 15s per customer, leave 2s buffer
-                    logger.debug(f"Customer {customer_name}: individual_timeout={individual_timeout:.1f}s, total_remaining={timeout_seconds - elapsed:.1f}s")
-                    if individual_timeout < 3:
-                        logger.warning(f"Not enough time ({individual_timeout:.1f}s) for analysis, using fallback")
-                        result = _generate_fallback_analysis(customer, query)
-                        source = "fallback_insufficient_time"
-                        failed_analyses += 1
-                    else:
-                        # Fix: generate_sales_insights is already async, no need for to_thread
-                        logger.info(f"Starting agent analysis with timeout {individual_timeout:.1f}s for {customer_name}")
-                        result = await asyncio.wait_for(
-                            generate_sales_insights(
-                                customer_id=customer_id,
-                                query=query
-                            ),
-                            timeout=individual_timeout
-                        )
-                        
-                        # Cache the result
-                        if result and not result.get('error'):
-                            analysis_cache.set(customer_id, result)
-                            openai_circuit_breaker.record_success()
-                            successful_analyses += 1
-                            source = "live_analysis"
-                            logger.info(f"Agent analysis successful for {customer_name}, cached")
-                        else:
-                            # Analysis failed
-                            logger.warning(f"Analysis failed for customer {customer_name}: {result.get('error', 'Unknown error')}")
-                            result = _generate_fallback_analysis(customer, query)
-                            analysis_cache.set_timeout(customer_id, timeout_seconds=60)
-                            openai_circuit_breaker.record_failure()
-                            failed_analyses += 1
-                            source = "fallback_analysis_failed"
-                            logger.warning(f"Fallback used due to analysis error, timeout set to 60s")
-                            
-                except asyncio.TimeoutError:
-                    logger.warning(f"Analysis timeout for customer {customer_name} after {individual_timeout:.1f}s")
-                    logger.warning(f"TIMEOUT DETAILS: individual_timeout={individual_timeout:.1f}s, elapsed_total={elapsed:.1f}s")
-                    result = _generate_fallback_analysis(customer, query)
-                    analysis_cache.set_timeout(customer_id, timeout_seconds=60)
-                    openai_circuit_breaker.record_failure()
-                    failed_analyses += 1
-                    source = "fallback_timeout"
-                except Exception as e:
-                    logger.error(f"Analysis error for customer {customer_name}: {type(e).__name__}: {e}")
-                    logger.error(f"ERROR DETAILS: traceback={traceback.format_exc()[:500]}")
-                    result = _generate_fallback_analysis(customer, query)
-                    analysis_cache.set_timeout(customer_id, timeout_seconds=60)
-                    openai_circuit_breaker.record_failure()
-                    failed_analyses += 1
-                    source = f"fallback_error_{type(e).__name__}"
-            
-            # Derive sentiment trend from RPC history (1–5 scale → −1 to +1)
+        for outcome in outcomes:
+            result   = outcome["result"]
+            customer = outcome["customer"]
+            source   = outcome["source"]
+
             history = result.get("customer_history") or []
             sentiment_trend = [
                 {
@@ -673,8 +693,8 @@ async def get_proactive_insights(
                 if item.get("created_at") and item.get("sentiment_score") is not None
             ]
 
-            brief = {
-                "customerId": customer_id,
+            briefs.append({
+                "customerId": customer["id"],
                 "customer": _map_customer_to_frontend(customer),
                 "riskScore": _calculate_risk_score(customer, result),
                 "synthesizedBrief": result.get("executive_brief", "Analysis incomplete"),
@@ -682,12 +702,9 @@ async def get_proactive_insights(
                 "recommendation": _generate_recommendation(result),
                 "sentimentTrend": sentiment_trend,
                 "lastUpdated": datetime.now().isoformat(),
-                "source": source
-            }
-            
-            briefs.append(brief)
-        
-        # If we have no briefs, use mock data as final fallback
+                "source": source,
+            })
+
         if not briefs:
             from lib.mock_data import getAtRiskBriefs
             briefs = getAtRiskBriefs(limit)
@@ -777,49 +794,157 @@ async def send_outreach(request: OutreachRequest):
         "sent_at": datetime.now().isoformat()
     }
 
+@app.post("/api/notify")
+async def send_notification(request: NotifyRequest, http_request: Request):
+    """
+    Phase 6.1 - Send an action-required notification to an account manager.
+
+    Dispatches via email (Resend/SMTP) or Slack (Incoming Webhook/Bot Token),
+    then persists a record to the outreach_log table.
+    Rate-limited to 10 requests per minute per client IP.
+    """
+    client_ip = http_request.client.host if http_request.client else "unknown"
+
+    # Rate limiting
+    now = time.time()
+    window_start = now - _RATE_LIMIT_WINDOW
+    timestamps = [t for t in _rate_limit_store.get(client_ip, []) if t > window_start]
+    if len(timestamps) >= _RATE_LIMIT_MAX:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded. Max {_RATE_LIMIT_MAX} notifications per {int(_RATE_LIMIT_WINDOW)}s."
+        )
+    timestamps.append(now)
+    _rate_limit_store[client_ip] = timestamps
+
+    if not _notify_available:
+        raise HTTPException(status_code=503, detail="Notification services not loaded.")
+
+    result = notify_dispatch(
+        channel=request.channel,
+        recipient=request.recipient,
+        message=request.message,
+        subject=request.subject,
+        customer_context=request.customer_context,
+    )
+
+    if result.get("success"):
+        try:
+            from tools import get_supabase
+            supabase = await get_supabase()
+            await supabase.table("outreach_log").insert({
+                "customer_id": request.customer_id,
+                "account_manager_email": request.recipient,
+                "channel": request.channel,
+                "brief_snapshot": request.brief_snapshot,
+                "message_id": result.get("message_id"),
+                "success": True,
+            }).execute()
+        except Exception as log_exc:
+            logger.warning("outreach_log insert failed (non-fatal): %s", log_exc)
+
+    return {
+        "success": result.get("success", False),
+        "message_id": result.get("message_id"),
+        "channel": request.channel,
+        "recipient": request.recipient,
+        "sent_at": result.get("timestamp"),
+        "error": result.get("error"),
+    }
+
+@app.get("/api/notify/history")
+async def get_notify_history(limit: int = 20):
+    """
+    Phase 6.2 - Return recent outreach_log entries for the Outreach History panel.
+    Joins with customers to include the customer name alongside each log entry.
+    """
+    try:
+        from tools import get_supabase
+        supabase = await get_supabase()
+        response = await (
+            supabase.table("outreach_log")
+            .select("*, customers(name)")
+            .order("sent_at", desc=True)
+            .limit(limit)
+            .execute()
+        )
+        entries = []
+        for row in (response.data or []):
+            customer_info = row.get("customers") or {}
+            entries.append({
+                "id": row.get("id"),
+                "customer_id": row.get("customer_id"),
+                "customer_name": customer_info.get("name") if isinstance(customer_info, dict) else None,
+                "account_manager_email": row.get("account_manager_email", ""),
+                "channel": row.get("channel", ""),
+                "sent_at": row.get("sent_at", ""),
+                "message_id": row.get("message_id"),
+                "success": row.get("success", True),
+            })
+        return {"entries": entries, "total": len(entries)}
+    except Exception as exc:
+        logger.warning("outreach_log history fetch failed: %s", exc)
+        return {"entries": [], "total": 0}
+
 # ======================
 # Utility Functions
 # ======================
 
 _STATUS_MAP = {"active": "Healthy", "at_risk": "At Risk", "churned": "Churned"}
+_DEFAULT_AM_EMAIL = os.getenv("DEFAULT_AM_EMAIL", "")
 
 def _map_customer_to_frontend(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalize a raw Supabase customer row to the frontend Customer interface shape."""
+    """Normalize a raw Supabase customer row to the frontend Customer interface shape.
+    Schema columns: id, name, annual_contract_value, status, sector, created_at
+    """
+    created_at = row.get("created_at", "")
+    # Estimate annual contract end date as 365 days after creation
+    contract_end_date = ""
+    if created_at:
+        try:
+            created_dt = datetime.fromisoformat(created_at.replace("Z", "+00:00").replace("+00:00+00:00", "+00:00"))
+            contract_end_date = (created_dt + timedelta(days=365)).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+
     return {
         "id": row.get("id", ""),
         "name": row.get("name", ""),
         "acv": row.get("annual_contract_value", 0),
         "status": _STATUS_MAP.get(row.get("status", ""), "Healthy"),
-        "industry": row.get("industry", row.get("sector", "")),
-        "lastContactDate": row.get("updated_at", ""),
-        "contractEndDate": row.get("contract_end_date", ""),
-        "accountManager": {"name": "Unassigned", "email": ""},
+        "industry": row.get("sector", row.get("industry", "")),
+        "lastContactDate": created_at[:10] if created_at else "",
+        "contractEndDate": contract_end_date,
+        "accountManager": {"name": "Sales VP", "email": _DEFAULT_AM_EMAIL},
     }
 
 
 def _calculate_risk_score(customer: Dict[str, Any], analysis_result: Dict[str, Any]) -> int:
-    """Calculate a risk score based on customer data and analysis."""
-    # Simplified risk calculation
-    base_score = 50
-    
-    # Adjust based on status
-    if customer.get("status") == "at_risk":
-        base_score += 30
-    elif customer.get("status") == "churned":
-        base_score = 100
-    
-    if customer.get("contract_end_date"):
-        try:
-            end_date = datetime.fromisoformat(customer["contract_end_date"].replace("Z", "+00:00"))
-            days_until_end = (end_date - datetime.now(timezone.utc)).days
-            if days_until_end < 30:
-                base_score += 40
-            elif days_until_end < 90:
-                base_score += 20
-        except Exception:
-            pass
-    
-    # Cap at 100
+    """Calculate a risk score from available schema columns and analysis insights.
+    Schema has: status, annual_contract_value, created_at (no contract_end_date).
+    """
+    status = customer.get("status", "")
+    acv = customer.get("annual_contract_value", 0)
+
+    if status == "churned":
+        return 100
+
+    # Base by status
+    base_score = 80 if status == "at_risk" else 50
+
+    # ACV tier: higher ACV = higher business risk
+    if acv >= 150000:
+        base_score += 10
+    elif acv >= 75000:
+        base_score += 5
+
+    # Insight density from agent analysis: more triggers = higher risk
+    insights = analysis_result.get("insights") or []
+    if len(insights) >= 5:
+        base_score += 8
+    elif len(insights) >= 3:
+        base_score += 4
+
     return min(100, base_score)
 
 def _generate_fallback_analysis(customer: Dict[str, Any], query: str) -> Dict[str, Any]:

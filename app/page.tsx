@@ -7,11 +7,13 @@ import { ThemeToggle } from '@/components/theme-toggle'
 import { QueryInterface } from '@/components/command-center/query-interface'
 import { ChurnRiskFeed } from '@/components/command-center/churn-risk-feed'
 import { OutreachModal } from '@/components/command-center/outreach-modal'
+import { OutreachHistory } from '@/components/command-center/outreach-history'
 import type { ChurnBrief } from '@/lib/types'
 
 export default function CommandCenter() {
   const [selectedBrief, setSelectedBrief] = useState<ChurnBrief | null>(null)
   const [isOutreachModalOpen, setIsOutreachModalOpen] = useState(false)
+  const [historyRefreshKey, setHistoryRefreshKey] = useState(0)
 
   const handleOutreach = (brief: ChurnBrief) => {
     setSelectedBrief(brief)
@@ -21,6 +23,10 @@ export default function CommandCenter() {
   const handleCloseOutreach = () => {
     setIsOutreachModalOpen(false)
     setTimeout(() => setSelectedBrief(null), 200)
+  }
+
+  const handleOutreachSuccess = () => {
+    setHistoryRefreshKey((k) => k + 1)
   }
 
   return (
@@ -66,15 +72,23 @@ export default function CommandCenter() {
             <QueryInterface />
           </div>
 
-          {/* Right Column: Churn Risk Feed */}
-          <div className='h-full min-h-[500px]'>
-            <ChurnRiskFeed onOutreach={handleOutreach} />
+          {/* Right Column: Churn Risk Feed + Outreach History */}
+          <div className='flex flex-col gap-4 h-full min-h-[500px]'>
+            <div className='flex-1 min-h-0'>
+              <ChurnRiskFeed onOutreach={handleOutreach} />
+            </div>
+            <OutreachHistory refreshTrigger={historyRefreshKey} />
           </div>
         </div>
       </main>
 
       {/* Outreach Modal */}
-      <OutreachModal brief={selectedBrief} isOpen={isOutreachModalOpen} onClose={handleCloseOutreach} />
+      <OutreachModal
+        brief={selectedBrief}
+        isOpen={isOutreachModalOpen}
+        onClose={handleCloseOutreach}
+        onSuccess={handleOutreachSuccess}
+      />
     </div>
   )
 }

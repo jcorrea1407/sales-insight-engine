@@ -48,7 +48,7 @@ export function QueryInterface() {
     setIsLoading(true)
 
     const controller = new AbortController()
-    const timeoutId = setTimeout(() => controller.abort(), 60000)
+    const timeoutId = setTimeout(() => controller.abort(), 120000)
 
     try {
       const res = await fetch("/api/agent/query", {
@@ -109,7 +109,7 @@ export function QueryInterface() {
       }
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") {
-        setError("Request timed out after 60 seconds.")
+        setError("Request timed out after 120 seconds.")
       } else {
         setError(err instanceof Error ? err.message : "An error occurred")
       }

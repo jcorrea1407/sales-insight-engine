@@ -29,7 +29,7 @@ ASIE combines a **Next.js** frontend with a **Python/LangGraph** AI backend to a
 │                                     │
 │  QueryInterface  ChurnRiskFeed      │
 │  CustomerCard    OutreachModal      │
-│  HybridChart (Recharts)             │
+│  HybridChart     OutreachHistory    │
 └──────────────┬──────────────────────┘
                │  SSE stream / REST
 ┌──────────────▼──────────────────────┐
@@ -38,7 +38,8 @@ ASIE combines a **Next.js** frontend with a **Python/LangGraph** AI backend to a
 │                                     │
 │  /api/agent/query  → SSE stream     │
 │  /api/churn-risk/proactive          │
-│  /api/outreach/send                 │
+│  /api/notify       → dispatch       │
+│  /api/notify/history                │
 └──────────────┬──────────────────────┘
                │
 ┌──────────────▼──────────────────────┐
@@ -56,7 +57,18 @@ ASIE combines a **Next.js** frontend with a **Python/LangGraph** AI backend to a
 │  customers  │   │  -ada-002       │
 │  tickets    │   └─────────────────┘
 │  transcripts│
-└─────────────┘
+│  outreach_  │
+│  log        │
+└──────┬──────┘
+       │  email / Slack
+┌──────▼──────────────────────────────┐
+│   Notification Services             │
+│   backend/notifications/            │
+│                                     │
+│   email_service  → Resend / SMTP    │
+│   slack_service  → Webhook / Bot    │
+│   notify_router  → unified dispatch │
+└─────────────────────────────────────┘
 ```
 
 ### LangGraph Agent Nodes
@@ -139,9 +151,12 @@ Sales Insight Engine/
 │   ├── api/
 │   │   ├── agent/query/route.ts       # Proxies to Python SSE stream
 │   │   ├── churn-risk/route.ts        # Fetches proactive insights
+│   │   ├── notify/
+│   │   │   ├── route.ts               # POST /api/notify (Zod-validated proxy)
+│   │   │   └── history/route.ts       # GET /api/notify/history
 │   │   └── outreach/
-│   │       ├── email/route.ts         # Email outreach handler
-│   │       └── slack/route.ts         # Slack outreach handler
+│   │       ├── email/route.ts         # Legacy email outreach handler
+│   │       └── slack/route.ts         # Legacy Slack outreach handler
 │   └── page.tsx                       # Main dashboard
 ├── components/
 │   └── command-center/
@@ -149,8 +164,16 @@ Sales Insight Engine/
 │       ├── churn-risk-feed.tsx        # At-risk account feed
 │       ├── customer-card.tsx          # Expandable churn brief card
 │       ├── hybrid-chart.tsx           # Sentiment sparkline + ACV chart
-│       ├── outreach-modal.tsx         # Email / Slack send modal
+│       ├── outreach-modal.tsx         # Email / Slack send modal → /api/notify
+│       ├── outreach-history.tsx       # Sent notifications log panel
 │       └── tool-status-chip.tsx       # Animated agent tool indicators
+├── backend/
+│   └── notifications/
+│       ├── email_service.py           # Resend (primary) + SMTP (fallback)
+│       ├── slack_service.py           # Webhook (primary) + Bot Token (fallback)
+│       └── notify_router.py           # Unified dispatch + HTML rendering
+├── migrations/
+│   └── 007_add_outreach_log.sql       # outreach_log table + indexes
 ├── lib/
 │   ├── types.ts                       # Shared TypeScript interfaces
 │   └── mock-data.ts                   # Fallback data for dev/demo
@@ -200,15 +223,40 @@ OPENAI_API_KEY=sk-...
 
 # Optional — defaults to http://localhost:8000
 PYTHON_BACKEND_URL=http://localhost:8000
+
+# Phase 6 — Outreach Notifications (at least one email and one Slack transport required)
+# Email: Resend (preferred)
+RESEND_API_KEY=re_...
+EMAIL_FROM=asie@yourdomain.com
+
+# Email: SMTP fallback (used when RESEND_API_KEY is absent)
+SMTP_HOST=smtp.yourdomain.com
+SMTP_PORT=587
+SMTP_USER=you@yourdomain.com
+SMTP_PASSWORD=...
+
+# Slack: Incoming Webhook (preferred — create at api.slack.com/apps)
+SLACK_WEBHOOK_URL=https://hooks.slack.com/services/T.../B.../...
+
+# Slack: Bot Token fallback (used when SLACK_WEBHOOK_URL is absent)
+SLACK_BOT_TOKEN=xoxb-...
+SLACK_DEFAULT_CHANNEL=#sales-alerts
 ```
+
+> **Note:** Python reads from `.env`; Next.js reads from `.env.local` for local overrides.
+> For notification delivery only `RESEND_API_KEY` **or** `SMTP_HOST` (email) and
+> `SLACK_WEBHOOK_URL` **or** `SLACK_BOT_TOKEN` (Slack) are required.
 
 ### 3. Set up the database
 
-Run the pgvector migration in your Supabase SQL editor (see `migrations/`) then seed mock data:
+Run all migrations in order in your Supabase SQL editor (see `migrations/`), then seed mock data:
 
 ```bash
+# migrations/001 through 007 must all be run
 python seed_data.py
 ```
+
+Migration `007_add_outreach_log.sql` creates the `outreach_log` table required for Phase 6 notification history.
 
 ### 4. Start the backend
 
